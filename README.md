@@ -39,6 +39,7 @@ $ rattle-port status semver
 | `import ... --offline` | Read the cached tarball under `.cache/`, touch no network |
 | `import ... --force` | Re-scaffold over an existing `PORT.md` |
 | `status DIR` | Read `PORT.md`/`rattle.toml`, print the rung table |
+| `dep DIR [--offline]` | Print the porting order: the crate's runtime dependencies first (resolved recursively from the cache, cycle-guarded), the crate itself last — each row marked cached/NOT CACHED and scaffolded/no scaffold yet |
 
 ## What the scaffold contains
 
@@ -75,8 +76,8 @@ by hand and an offline import works without a prior online run.
 - **Translate arbitrary JavaScript.** Stubs are `todo!()`; the JS bodies are
   not translated. Each function is re-implemented in Rattle.
 - **Port dependencies.** npm deps (mime-types needs mime-db) are listed, not
-  ported or vendored. Stub implementations assume them until a dependency is
-  ported too.
+  ported or vendored. `rattle-port dep` prints the porting order; stub
+  implementations assume them until a dependency is ported too.
 - **Prove f64.** Float behaviour is out of reach of the current proof loop.
 - **Find tests in the wild.** Published tarballs often ship no test files
   (both semver and mime-types do); the scaffold then carries the package's

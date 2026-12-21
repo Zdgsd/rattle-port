@@ -5,6 +5,20 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.0] - 2026-12-21
+
+### Added
+
+- `dep DIR [--offline]` — the dependency-resolution mode. `import` now
+  records package.json `dependencies` (runtime deps only; dev/peer
+  excluded) in `rattle.toml` and PORT.md. `dep` reads them back and
+  prints the porting order: each dependency resolved recursively from
+  the cache (online fallback to the registry), cycle-guarded, ordered
+  dependencies-first, and marked cached/NOT CACHED and
+  scaffolded/no-scaffold-yet. The sibling convention is honoured: a
+  ported dependency crate sitting next to the scaffold (named after its
+  npm name) is reported as scaffolded. Five new tests; 14 total.
+
 ## [0.1.0] - 2026-12-20
 
 ### Added

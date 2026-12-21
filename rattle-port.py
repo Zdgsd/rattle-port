@@ -5,6 +5,7 @@
 
   rattle-port import npm:<name>[@version] [--out DIR] [--offline] [--force]
   rattle-port status DIR
+  rattle-port dep DIR [--offline]
 
 `import` fetches a package from the npm registry, reads its public API
 surface (the `.d.ts` files when the package ships types, the JS entry file
@@ -12,7 +13,10 @@ otherwise), counts its tests, and scaffolds a Rattle crate: MODULE.bazel,
 BUILD.bazel, rattle.toml, antt-project.json, src/lib.rt with one stub per
 export, specs/Lib.antt, proofs/Lib.antt, and PORT.md — the per-function
 rung tracker. `status` reads PORT.md and rattle.toml back and prints the
-table.
+table. `dep DIR` reads a scaffold's recorded runtime dependencies and
+prints the porting order: dependencies first (resolved recursively from
+the cache, cycle-guarded), this crate last, each row marked scaffolded,
+pending, or NOT CACHED.
 
 Tarballs cache under .cache/ next to this script (override with
 RATTLE_PORT_CACHE). `--offline` reads the cache and touches no network.
@@ -37,7 +41,7 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 
-VERSION = "0.1.0"
+VERSION = "0.2.0"
 REGISTRY = "https://registry.npmjs.org"
 CACHE = Path(os.environ.get(
     "RATTLE_PORT_CACHE",
@@ -308,6 +312,14 @@ def extract_api(root, pkg, dts_files):
     return list(exports.values()), "%s (no .d.ts in the tarball)" % rel
 
 
+def collect_deps(root, pkg):
+    """Runtime dependencies from package.json: [(name, range), ...] in
+    declaration order. devDependencies and peerDependencies do not count:
+    the port needs runtime deps only."""
+    deps = pkg.get("dependencies") or {}
+    return [(n, r) for n, r in deps.items()]
+
+
 def collect_tests(root, pkg):
     """Test files (tests/ or test/ dirs, *.test.* anywhere) + the test script."""
     found = []
@@ -349,12 +361,17 @@ rattle_library(
 
 
 def render_rattle_toml(ctx):
-    return """[package]
+    out = ["""[package]
 name = "%(crate)s"
 version = "%(version)s"
 targets = ["x86_64-linux"]
 proved = false
-""" % ctx
+""" % ctx]
+    if ctx.get("deps"):
+        out.append("\n[dependencies]\n")
+        for name, rng in ctx["deps"]:
+            out.append('%s = "%s"\n' % (name, rng))
+    return "".join(out)
 
 
 def render_antt_project(ctx):
@@ -434,6 +451,17 @@ def render_port_md(ctx):
     out.append("")
     out.append("API surface extracted from: %s." % ctx["source"])
     out.append("")
+    if ctx.get("deps"):
+        out.append("## Runtime dependencies")
+        out.append("")
+        out.append("Recorded from package.json `dependencies` (devDependencies")
+        out.append("and peerDependencies excluded — the port needs runtime deps")
+        out.append("only). Port each one first; `rattle-port dep .` prints the")
+        out.append("full porting order.")
+        out.append("")
+        for name, rng in ctx["deps"]:
+            out.append("- `%s` (%s)" % (name, rng))
+        out.append("")
     out.append("## Rung tracker")
     out.append("")
     out.append("| export | kind | extracted | scaffolded | implemented | proved |")
@@ -459,8 +487,14 @@ def render_port_md(ctx):
     out.append("")
     out.append("- **Translate arbitrary JavaScript.** The stubs are `todo!()`; the JS")
     out.append("  bodies are not translated. Each function is re-implemented in Rattle.")
-    out.append("- **Port dependencies.** npm deps (e.g. `mime-db`) are not ported or")
-    out.append("  vendored here; stubs assume them until a dependency is ported too.")
+    if ctx.get("deps"):
+        out.append("- **Port dependencies.** The npm deps listed above are not")
+        out.append("  ported or vendored here; stubs assume them. Run")
+        out.append("  `rattle-port dep .` for the porting order, then port each")
+        out.append("  dependency the same way before this crate's rung 4.")
+    else:
+        out.append("- **Port dependencies.** npm deps (e.g. `mime-db`) are not ported or")
+        out.append("  vendored here; stubs assume them until a dependency is ported too.")
     out.append("- **Prove f64.** Float behaviour is out of reach of the current proof")
     out.append("  loop; functions over f64 land last, if at all.")
     out.append("- **Parse TypeScript fully.** Extraction is regex: declarations it does")
@@ -510,9 +544,11 @@ def cmd_import(args):
         dts = find_dts(root, pkg)
         exports, source = extract_api(root, pkg, dts)
         tests, test_script = collect_tests(root, pkg)
+        deps = collect_deps(root, pkg)
         ctx = {
             "name": name, "version": version, "crate": crate,
             "exports": exports, "tests": tests, "test_script": test_script,
+            "deps": deps,
             "source": source, "date": time.strftime("%Y-%m-%d"),
         }
         write_scaffold(out, ctx)
@@ -573,6 +609,80 @@ def cmd_status(args):
         print("  next: prove the implemented functions (PORT.md rung 4)")
 
 
+def cmd_dep(args):
+    d = Path(args.dir)
+    manifest = d / "rattle.toml"
+    if not manifest.is_file():
+        die("%s has no rattle.toml — is it a rattle-port scaffold?" % d)
+    pkg = tomllib.loads(manifest.read_text(encoding="utf-8"))
+    deps = pkg.get("dependencies") or {}
+    print("rattle-port dep %s" % d)
+    print()
+    if not deps:
+        print("  no runtime dependencies recorded — port this crate directly.")
+        return
+
+    state = {}   # name -> (version, cached, scaffolded_path)
+    order = []   # post-order: dependencies land before their dependents
+
+    def visit(name, stack):
+        if name in state:
+            return
+        if name in stack:
+            print("  cycle: %s -> %s (recursion cut)" % (" -> ".join(stack + [name]), name))
+            state[name] = ("?", False, None)
+            return
+        stack = stack + [name]
+        p, version = latest_cached(name)
+        cached = p is not None
+        if p is None and not args.offline:
+            try:
+                p, version = resolve_tgz(name, None, False)
+                cached = True
+            except SystemExit:
+                pass
+        own = []
+        if p is not None:
+            root, tmp = extract_tgz(p)
+            try:
+                pp = root / "package.json"
+                pj = json.loads(pp.read_text(encoding="utf-8")) if pp.is_file() else {}
+                own = [n for n, _ in collect_deps(root, pj)]
+            finally:
+                shutil.rmtree(tmp, ignore_errors=True)
+        # The sibling convention: a ported dependency crate sits next to this
+        # scaffold, named after its npm name (scope/@ stripped).
+        sibling = d.parent / cache_stem(name)
+        scaffolded = sibling if (sibling / "rattle.toml").is_file() else None
+        for o in own:
+            visit(o, stack)
+        # State is recorded AFTER recursion: a cycle back to a package still
+        # on the stack must hit the cycle branch, not the memo.
+        state[name] = (version or "?", cached, scaffolded)
+        order.append(name)
+
+    for name in deps:
+        visit(name, [])
+
+    print("  porting order (dependencies first, this crate last):")
+    n = 0
+    for name in order:
+        n += 1
+        version, cached, scaffolded = state[name]
+        marks = []
+        if cached:
+            marks.append("cached")
+        else:
+            marks.append("NOT CACHED (run `import npm:%s` online, or drop the"
+                         " tarball in .cache/)" % name)
+        if scaffolded:
+            marks.append("scaffolded at %s" % scaffolded)
+        else:
+            marks.append("no scaffold yet")
+        print("    %d. %s@%s  %s" % (n, name, version, "; ".join(marks)))
+    print("    %d. %s (this crate)" % (n + 1, pkg.get("package", {}).get("name", d.name)))
+
+
 def main():
     ap = argparse.ArgumentParser(
         prog="rattle-port",
@@ -588,8 +698,16 @@ def main():
     imp.add_argument("--force", action="store_true", help="re-scaffold over an existing PORT.md")
     st = sub.add_parser("status", help="print a scaffold's rung table")
     st.add_argument("dir", help="the scaffold directory")
+    dp = sub.add_parser("dep", help="print a scaffold's porting order (deps first)")
+    dp.add_argument("dir", help="the scaffold directory")
+    dp.add_argument("--offline", action="store_true", help="read .cache/ only, no network")
     args = ap.parse_args()
-    cmd_import(args) if args.cmd == "import" else cmd_status(args)
+    if args.cmd == "import":
+        cmd_import(args)
+    elif args.cmd == "dep":
+        cmd_dep(args)
+    else:
+        cmd_status(args)
 
 
 if __name__ == "__main__":

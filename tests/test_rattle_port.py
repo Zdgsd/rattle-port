@@ -189,5 +189,87 @@ class ImportTests(unittest.TestCase):
         self.assertIn("mod proofs", proofs)
 
 
+class DepTests(unittest.TestCase):
+    def make_cache(self):
+        root = Path(tempfile.mkdtemp(prefix="rattle-port-test-"))
+        cache = root / "cache"
+        cache.mkdir()
+        return root, cache
+
+    def cache_pkg(self, cache, pkg_json, files):
+        root = Path(tempfile.mkdtemp(prefix="rattle-port-test-"))
+        tgz = make_pkg(root, pkg_json, files)
+        stem = pkg_json["name"].lstrip("@").replace("/", "_")
+        (cache / ("%s-%s.tgz" % (stem, pkg_json["version"]))).write_bytes(tgz.read_bytes())
+
+    def test_import_records_runtime_deps(self):
+        root, cache = self.make_cache()
+        self.cache_pkg(cache, JS_PKG, JS_FILES)
+        out = root / "out"
+        p = run_cli("import", "npm:demo", "--out", str(out), "--offline", cache=cache)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        toml = (out / "rattle.toml").read_text()
+        self.assertIn("[dependencies]", toml)
+        self.assertIn('dep-a = "^1.0.0"', toml)
+        port = (out / "PORT.md").read_text()
+        self.assertIn("## Runtime dependencies", port)
+        self.assertIn("`dep-a` (^1.0.0)", port)
+
+    def test_dep_prints_porting_order(self):
+        root, cache = self.make_cache()
+        self.cache_pkg(cache, JS_PKG, JS_FILES)
+        self.cache_pkg(cache, {"name": "dep-a", "version": "1.0.0", "main": "index.js"},
+                       {"index.js": "module.exports = {}\n"})
+        out = root / "demo"
+        p = run_cli("import", "npm:demo", "--out", str(out), "--offline", cache=cache)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        p = run_cli("dep", str(out), "--offline", cache=cache)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertIn("dep-a@1.0.0", p.stdout)
+        self.assertIn("no scaffold yet", p.stdout)
+        self.assertIn("demo (this crate)", p.stdout)
+
+    def test_dep_detects_sibling_scaffold(self):
+        root, cache = self.make_cache()
+        self.cache_pkg(cache, JS_PKG, JS_FILES)
+        self.cache_pkg(cache, {"name": "dep-a", "version": "1.0.0", "main": "index.js"},
+                       {"index.js": "module.exports = {}\n"})
+        out = root / "demo"
+        p = run_cli("import", "npm:demo", "--out", str(out), "--offline", cache=cache)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        # The sibling convention: the ported dep crate sits next to the scaffold.
+        sib = out.parent / "dep-a"
+        sib.mkdir()
+        (sib / "rattle.toml").write_text('[package]\nname = "dep-a"\n')
+        p = run_cli("dep", str(out), "--offline", cache=cache)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertIn("scaffolded at %s" % sib, p.stdout)
+
+    def test_dep_cycle_guard(self):
+        root, cache = self.make_cache()
+        self.cache_pkg(cache, {"name": "cyc-a", "version": "1.0.0",
+                               "dependencies": {"cyc-b": "*"}},
+                       {"index.js": "module.exports = {}\n"})
+        self.cache_pkg(cache, {"name": "cyc-b", "version": "1.0.0",
+                               "dependencies": {"cyc-a": "*"}},
+                       {"index.js": "module.exports = {}\n"})
+        out = root / "cyc-a"
+        p = run_cli("import", "npm:cyc-a", "--out", str(out), "--offline", cache=cache)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        p = run_cli("dep", str(out), "--offline", cache=cache)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertIn("cycle:", p.stdout)
+
+    def test_dep_without_deps(self):
+        root, cache = self.make_cache()
+        self.cache_pkg(cache, DTS_PKG, DTS_FILES)
+        out = root / "typed-demo"
+        p = run_cli("import", "npm:typed-demo", "--out", str(out), "--offline", cache=cache)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        p = run_cli("dep", str(out), "--offline", cache=cache)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertIn("no runtime dependencies recorded", p.stdout)
+
+
 if __name__ == "__main__":
     unittest.main()
